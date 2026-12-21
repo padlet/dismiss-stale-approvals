@@ -4,13 +4,11 @@ author: 'Graphite'
 
 inputs:
   github-token:
-    description:
-      'A GITHUB_TOKEN secret or PAT that has write access to the repository'
+    description: 'A GITHUB_TOKEN secret or PAT that has write access to the repository'
     required: true
   fetch-depth:
     default: 250
-    description:
-      'The maximum length of a branch from head to base that will be compared to the previous run. If the branch is longer than this number, reviews will always be dismissed.'
+    description: 'How many commits of history to fetch first. When a merge base lies deeper, the history is deepened (commits and trees only) until it is found.'
     required: false
   dry-run:
     description: 'Comment on the PR instead of dismissing approvals.'
@@ -18,7 +16,7 @@ inputs:
     default: false
 
 runs:
-  using: "composite"
+  using: 'composite'
   steps:
     - name: Set Workflow Run URL as Output
       shell: bash
@@ -46,13 +44,15 @@ runs:
     - name: Read SHAs
       shell: bash
       run: |
-       echo "HEAD_SHA=${{ github.event.pull_request.head.sha }}" >> $GITHUB_ENV
-       echo "BASE_SHA=${{ github.event.pull_request.base.sha }}" >> $GITHUB_ENV
+        echo "HEAD_SHA=${{ github.event.pull_request.head.sha }}" >> $GITHUB_ENV
+        echo "BASE_SHA=${{ github.event.pull_request.base.sha }}" >> $GITHUB_ENV
 
     - name: Check if diff has changed
       continue-on-error: true
       id: check
       shell: bash
+      env:
+        BASE_REF: ${{ github.event.pull_request.base.ref }}
       run: |
         echo "MATCH=0" >> $GITHUB_ENV
 
@@ -67,10 +67,47 @@ runs:
         git remote add origin https://oauth2:"${{ inputs.github-token }}"@github.com/"${{ github.repository }}".git
         git fetch -q origin --depth="${{ inputs.fetch-depth }}" "${{ env.PREV_BASE_SHA }}" "${{ env.PREV_HEAD_SHA }}" "${{ env.BASE_SHA }}" "${{ env.HEAD_SHA }}"
 
+        # A branch further behind its base than fetch-depth has its merge base outside the shallow
+        # history, so git finds none. Deepen the two histories, doubling each time, until it does.
+        # Blobs stay on the server until a merge or diff needs them.
+        with_merge_base() {
+          local deepen="${{ inputs.fetch-depth }}"
+          until git merge-base "$1" "$2" > /dev/null; do
+            if [ "$deepen" -gt 32000 ]; then
+              echo "No merge base of $1 and $2; giving up"
+              return 1
+            fi
+            echo "No merge base of $1 and $2 in the fetched history; deepening by $deepen"
+            git fetch -q origin --filter=blob:none --deepen="$deepen" "$1" "$2" || return 1
+            deepen=$((deepen * 2))
+          done
+        }
+
+        # A push that only merges the base branch in, with no conflict and no edit of its own, keeps
+        # the approvals: what the reviewers approved is unchanged. That is: HEAD is a two-parent merge
+        # of the approved head and a commit on the base branch, and its tree is exactly what git's
+        # own merge of the two produces. The base branch's tip is fetched because the PR's stored
+        # base.sha can lag behind it.
+        PARENTS=$(git rev-list --parents -n 1 "${{ env.HEAD_SHA }}")
+        read -r _ FIRST_PARENT MERGED_IN EXTRA <<< "$PARENTS"
+        if [ -n "$MERGED_IN" ] && [ -z "$EXTRA" ] && [ "$FIRST_PARENT" = "${{ env.PREV_HEAD_SHA }}" ]; then
+          git fetch -q origin --depth="${{ inputs.fetch-depth }}" "refs/heads/$BASE_REF:refs/base"
+          if git merge-base --is-ancestor "$MERGED_IN" refs/base &&
+            with_merge_base "$FIRST_PARENT" "$MERGED_IN" &&
+            AUTO_TREE=$(git merge-tree --write-tree "$FIRST_PARENT" "$MERGED_IN") &&
+            [ "$AUTO_TREE" = "$(git rev-parse "${{ env.HEAD_SHA }}^{tree}")" ]; then
+            echo "MATCH=1" >> $GITHUB_ENV
+            echo "Clean merge of $BASE_REF ($MERGED_IN) into the previous head ${{ env.PREV_HEAD_SHA }}"
+            exit 0
+          fi
+        fi
+
         extract_changes() {
           git diff "$1".."$2" | grep -E '^[+-]'
         }
 
+        with_merge_base "${{ env.PREV_BASE_SHA }}" "${{ env.PREV_HEAD_SHA }}"
+        with_merge_base "${{ env.BASE_SHA }}" "${{ env.HEAD_SHA }}"
         PREV_MB=$(git merge-base "${{ env.PREV_BASE_SHA }}" "${{ env.PREV_HEAD_SHA }}")
         CURR_MB=$(git merge-base "${{ env.BASE_SHA }}" "${{ env.HEAD_SHA }}")
         echo "Merge bases: $PREV_MB $CURR_MB"
